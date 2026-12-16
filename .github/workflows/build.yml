@@ -1,0 +1,36 @@
+# Builds "Trailer Row Remover.exe" on a Windows machine every time the code changes,
+# and puts it on the Releases page so you can just download it.
+name: Build exe
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: pip install pymupdf pyinstaller
+
+      - name: Build
+        run: pyinstaller --noconfirm --onefile --windowed --name "Trailer Row Remover" trailer_remover.py
+
+      - name: Publish to Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Trailer Row Remover (latest)
+          body: Download the .exe below and double-click it.
+          files: dist/*.exe
+          make_latest: true
