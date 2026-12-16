@@ -1,0 +1,8 @@
+# never commit reports - they have driver and pay info
+*.pdf
+build/
+dist/
+*.spec
+__pycache__/
+*.pyc
+.venv/
