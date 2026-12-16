@@ -1,0 +1,267 @@
+"""
+remove_rows.py - remove table rows from a PDF by editing the ORIGINAL page in place.
+
+Nothing is re-drawn, re-fonted or re-built. The page's own drawing instructions are kept
+byte-for-byte, except:
+  1. the instruction blocks that draw the removed rows' text are deleted
+  2. the y-position NUMBERS of things below the removed rows are reduced so they slide up
+     (box borders that span the gap get only their bottom edge moved, so the box shrinks)
+Fonts, text, sizes, bold, colours, page size, footer, metadata, other pages: untouched.
+
+Before saving it proves this: every remaining word must have the same text, font, size,
+bold/italic flags and colour as the original, at exactly the original x and the expected y.
+If anything at all differs, nothing is saved.
+
+Usage:
+  python remove_rows.py list   input.pdf NS173105
+  python remove_rows.py remove input.pdf output.pdf 1-11 1-12 1-13
+"""
+import re
+import sys
+import pymupdf
+
+
+class RowRemovalError(Exception):
+    """Something about the file isn't what we expect. Message is written for the end user."""
+
+
+def check_source(doc):
+    """Only files printed from Crystal Reports with 'Microsoft Print to PDF' are supported.
+    Other PDF makers lay out text differently, so refuse early with a clear message."""
+    producer = (doc.metadata or {}).get("producer", "")
+    if "Microsoft: Print To PDF" not in producer:
+        raise RowRemovalError(
+            "This PDF was not made with \"Microsoft Print to PDF\".\n\n"
+            "Please go back to Crystal Reports, choose Print, pick the printer "
+            "\"Microsoft Print to PDF\", save the file, and try again with that new file.")
+
+ROW_TOL = 2.0  # words whose tops are within 2pt are on the same row
+NUM = r"-?\d+(?:\.\d+)?"
+
+
+# ---------------- finding rows ----------------
+
+def page_rows(page):
+    rows = []
+    for x0, y0, x1, y1, text, *_ in sorted(page.get_text("words"), key=lambda w: (w[1], w[0])):
+        if rows and abs(rows[-1]["y0"] - y0) <= ROW_TOL:
+            rows[-1]["words"].append(text)
+            rows[-1]["xw"].append((x0, text))
+            rows[-1]["y1"] = max(rows[-1]["y1"], y1)
+        else:
+            rows.append({"y0": y0, "y1": y1, "words": [text], "xw": [(x0, text)]})
+    for i, r in enumerate(rows):
+        r["text"], r["idx"] = " ".join(r["words"]), i
+        # left-to-right reading order, for showing the row to a person
+        r["display"] = " ".join(t for _, t in sorted(r["xw"]))
+    return rows
+
+
+def band_for(rows, i):
+    """The strip a row owns: halfway into the gap above to halfway into the gap below."""
+    r = rows[i]
+    above = rows[i - 1]["y1"] if i > 0 else r["y0"] - 2
+    below = rows[i + 1]["y0"] if i + 1 < len(rows) else r["y1"] + 2
+    return ((above + r["y0"]) / 2, (r["y1"] + below) / 2)
+
+
+def merge(bands):
+    out = []
+    for a, b in sorted(bands):
+        if out and a <= out[-1][1] + 0.01:
+            out[-1] = (out[-1][0], max(out[-1][1], b))
+        else:
+            out.append((a, b))
+    return out
+
+
+def footer_top(rows, height):
+    """Anything from the 'Page X of Y' line down stays pinned where it is."""
+    tops = [r["y0"] - 4 for r in rows if re.search(r"Page \d+ of \d+", r["text"])]
+    return min(tops) if tops else height
+
+
+# ---------------- the y-mapping ----------------
+
+def make_ymap(bands, pinned_from):
+    """Page-space y -> new y. Above a band: unchanged. Inside: collapsed to band top.
+    Below: moved up by the total height removed above it. Footer: unchanged."""
+    def ymap(y):
+        if y >= pinned_from:
+            return y
+        shift = 0.0
+        for a, b in bands:
+            if y >= b:
+                shift += b - a
+            elif y > a:
+                return a - shift
+        return y - shift
+    return ymap
+
+
+# ---------------- editing the content stream ----------------
+
+def fmt(v):
+    return f"{v:.6f}"
+
+
+def edit_stream(stream, ymap, bands, H):
+    """Walk the page's drawing instructions line by line and edit only what's needed."""
+    lines = stream.split("\n")
+
+    # The page starts with one scaling instruction, e.g. "0.75 0 0 -0.75 0 792 cm".
+    # It maps the stream's internal numbers to PDF points (y measured UP from the bottom).
+    # We work in top-down page coords (y measured DOWN from the top), so: Y = H - (d*y + f)
+    a, b, c, d, e, f = map(float, lines[0].split()[:6])
+    if not (lines[0].rstrip().endswith("cm") and b == 0 and c == 0):
+        raise RowRemovalError("This report has a layout the tool doesn't support yet. Nothing was changed. Please send the file to Manjot.")
+    to_page = lambda y: H - (d * y + f)
+    to_int = lambda Y: (H - Y - f) / d
+    mapy = lambda y: to_int(ymap(to_page(y)))
+    in_band = lambda Y: any(a_ <= Y < b_ for a_, b_ in bands)
+
+    out, removed_blocks = [lines[0]], 0
+    i = 1
+    while i < len(lines):
+        line = lines[i]
+
+        # A text block looks like: q / rg / BT / Tr / Tf / Tm / TJ / ET / Q
+        if line.strip() == "q":
+            j = i + 1
+            while j < len(lines) and lines[j].strip() != "Q":
+                j += 1
+            block = lines[i:j + 1]
+            tm = [k for k, l in enumerate(block) if l.rstrip().endswith(" Tm")]
+            is_text = any(l.strip() == "BT" for l in block)
+            if is_text and len(tm) == 1:
+                parts = block[tm[0]].split()
+                baseline = to_page(float(parts[5]))
+                if in_band(baseline):
+                    removed_blocks += 1          # drop this whole text block
+                    i = j + 1
+                    continue
+                parts[5] = fmt(mapy(float(parts[5])))
+                if parts[5] != block[tm[0]].split()[5] or ymap(baseline) != baseline:
+                    block[tm[0]] = " ".join(parts)
+                out.extend(block)
+                i = j + 1
+                continue
+
+        # Path points: "x y m" / "x y l" / "x1 y1 x2 y2 x3 y3 c" / "x y w h re"
+        toks = line.split()
+        if toks and toks[-1] in ("m", "l", "c") and all(re.fullmatch(NUM, t) for t in toks[:-1]):
+            vals = list(map(float, toks[:-1]))
+            changed = False
+            for k in range(1, len(vals), 2):
+                ny = mapy(vals[k])
+                if abs(ny - vals[k]) > 1e-9:
+                    vals[k], changed = ny, True
+            if changed:
+                line = " ".join(fmt(v) for v in vals) + " " + toks[-1]
+        elif toks and toks[-1] == "re":
+            raise RowRemovalError("This report has a layout the tool doesn't support yet. Nothing was changed. Please send the file to Manjot.")
+        out.append(line)
+        i += 1
+
+    return "\n".join(out), removed_blocks
+
+
+# ---------------- verification ----------------
+
+def spans(page):
+    """Every text span with its exact styling and position."""
+    res = []
+    for blk in page.get_text("dict")["blocks"]:
+        for ln in blk.get("lines", []):
+            for s in ln["spans"]:
+                if s["text"].strip():
+                    res.append((s["text"], s["font"], round(s["size"], 3), s["flags"],
+                                s["color"], round(s["origin"][0], 2), round(s["origin"][1], 2)))
+    return sorted(res, key=lambda t: (t[6], t[5]))
+
+
+def verify(src_page, new_page, bands, ymap):
+    errs = []
+    in_band = lambda Y: any(a <= Y < b for a, b in bands)
+    expected = sorted(
+        [(t, fnt, sz, fl, col, x, round(ymap(y), 2))
+         for (t, fnt, sz, fl, col, x, y) in spans(src_page) if not in_band(y)],
+        key=lambda t: (t[6], t[5]))
+    got = spans(new_page)
+    if len(expected) != len(got):
+        errs.append(f"span count: expected {len(expected)}, got {len(got)}")
+    for e, g in zip(expected, got):
+        if e[:6] != g[:6] or abs(e[6] - g[6]) > 0.02:
+            errs.append(f"mismatch:\n   expected {e}\n   got      {g}")
+            break
+    if src_page.rect != new_page.rect:
+        errs.append("page size changed")
+    return errs
+
+
+# ---------------- main ----------------
+
+def list_rows(src_path, needle):
+    """Rows containing `needle` as [(id, page_number, text)]."""
+    doc = pymupdf.open(src_path)
+    check_source(doc)
+    out = []
+    for pno, page in enumerate(doc):
+        for r in page_rows(page):
+            if needle.lower() in r["text"].lower():
+                out.append((f"{pno+1}-{r['idx']}", pno + 1, r["display"]))
+    return out
+
+
+def remove_rows(src_path, out_path, ids):
+    doc = pymupdf.open(src_path)
+    check_source(doc)
+    orig = pymupdf.open(src_path)   # untouched copy to compare against
+    wanted = {}
+    for rid in ids:
+        p, r = (int(x) for x in rid.split("-"))
+        wanted.setdefault(p - 1, []).append(r)
+
+    errs, removed_text = [], []
+    for pno, idxs in wanted.items():
+        page = doc[pno]
+        rows = page_rows(page)
+        removed_text += [rows[i]["text"] for i in idxs]
+        bands = merge(band_for(rows, i) for i in idxs)
+        ymap = make_ymap(bands, footer_top(rows, page.rect.height))
+
+        xrefs = page.get_contents()
+        if len(xrefs) != 1:
+            raise RowRemovalError("This report has a layout the tool doesn't support yet. Nothing was changed. Please send the file to Manjot.")
+        stream = doc.xref_stream(xrefs[0]).decode("latin1")
+        new_stream, n = edit_stream(stream, ymap, bands, page.rect.height)
+        doc.update_stream(xrefs[0], new_stream.encode("latin1"), compress=True)
+
+        errs += [f"page {pno+1}: {e}" for e in verify(orig[pno], doc[pno], bands, ymap)]
+        print(f"page {pno+1}: removed {n} text blocks for {len(idxs)} rows")
+
+    # Removed rows must not be findable anywhere
+    remaining = {r["text"] for p in doc for r in page_rows(p)}
+    errs += [f"still present: {t}" for t in removed_text if t in remaining]
+    # Untouched pages must be byte-identical
+    for pno in range(len(doc)):
+        if pno not in wanted:
+            for x in doc[pno].get_contents():
+                if doc.xref_stream(x) != orig.xref_stream(x):
+                    errs.append(f"page {pno+1} changed but shouldn't have")
+    if errs:
+        raise RowRemovalError("The safety check found a problem, so NOTHING was saved. "
+                              "Please send the original file to Manjot.\n\nDetails:\n" + "\n".join(errs))
+
+    # Full (non-incremental) save: the old content stream is NOT kept anywhere in the file.
+    doc.save(out_path, garbage=1)
+    print(f"Verified and saved {out_path}")
+    return out_path
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "list":
+        for rid, _, text in list_rows(sys.argv[2], sys.argv[3]):
+            print(f"[{rid}]  {text}")
+    elif sys.argv[1] == "remove":
+        remove_rows(sys.argv[2], sys.argv[3], sys.argv[4:])
