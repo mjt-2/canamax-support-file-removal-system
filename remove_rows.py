@@ -120,6 +120,23 @@ def edit_stream(stream, ymap, bands, H):
     mapy = lambda y: to_int(ymap(to_page(y)))
     in_band = lambda Y: any(a_ <= Y < b_ for a_, b_ in bands)
 
+    def map_path(line):
+        """Path points: "x y m" / "x y l" / "x1 y1 x2 y2 x3 y3 c". Lines, boxes AND clipping
+        frames are made of these, so they all move by the same rule as the text."""
+        toks = line.split()
+        if toks and toks[-1] in ("m", "l", "c") and all(re.fullmatch(NUM, t) for t in toks[:-1]):
+            vals = list(map(float, toks[:-1]))
+            changed = False
+            for k in range(1, len(vals), 2):
+                ny = mapy(vals[k])
+                if abs(ny - vals[k]) > 1e-9:
+                    vals[k], changed = ny, True
+            if changed:
+                return " ".join(fmt(v) for v in vals) + " " + toks[-1]
+        elif toks and toks[-1] == "re":
+            raise RowRemovalError("This report has a layout the tool doesn't support yet. Nothing was changed. Please send the file to Manjot.")
+        return line
+
     out, removed_blocks = [lines[0]], 0
     i = 1
     while i < len(lines):
@@ -143,24 +160,14 @@ def edit_stream(stream, ymap, bands, H):
                 parts[5] = fmt(mapy(float(parts[5])))
                 if parts[5] != block[tm[0]].split()[5] or ymap(baseline) != baseline:
                     block[tm[0]] = " ".join(parts)
+                # Some text sits inside its own clipping frame (q / frame / W* n / BT..ET / Q).
+                # The frame has to move with the text, or the text slides out of it and vanishes.
+                block = [l if k == tm[0] else map_path(l) for k, l in enumerate(block)]
                 out.extend(block)
                 i = j + 1
                 continue
 
-        # Path points: "x y m" / "x y l" / "x1 y1 x2 y2 x3 y3 c" / "x y w h re"
-        toks = line.split()
-        if toks and toks[-1] in ("m", "l", "c") and all(re.fullmatch(NUM, t) for t in toks[:-1]):
-            vals = list(map(float, toks[:-1]))
-            changed = False
-            for k in range(1, len(vals), 2):
-                ny = mapy(vals[k])
-                if abs(ny - vals[k]) > 1e-9:
-                    vals[k], changed = ny, True
-            if changed:
-                line = " ".join(fmt(v) for v in vals) + " " + toks[-1]
-        elif toks and toks[-1] == "re":
-            raise RowRemovalError("This report has a layout the tool doesn't support yet. Nothing was changed. Please send the file to Manjot.")
-        out.append(line)
+        out.append(map_path(line))
         i += 1
 
     return "\n".join(out), removed_blocks
@@ -196,6 +203,23 @@ def verify(src_page, new_page, bands, ymap):
             break
     if src_page.rect != new_page.rect:
         errs.append("page size changed")
+
+    # Lines, boxes and frames: every corner point must sit exactly where the shift rule puts it.
+    def shapes(page, f=lambda y: y):
+        out = []
+        for d in page.get_drawings():
+            pts = []
+            for it in d["items"]:
+                for v in it[1:]:
+                    if isinstance(v, pymupdf.Rect):
+                        pts += [(v.x0, f(v.y0)), (v.x1, f(v.y1))]
+                    elif isinstance(v, pymupdf.Point):
+                        pts.append((v.x, f(v.y)))
+            out.append(tuple(sorted((round(x, 1), round(y, 1)) for x, y in pts)))
+        return sorted(out)
+    exp_shapes, got_shapes = shapes(src_page, ymap), shapes(new_page)
+    if exp_shapes != got_shapes:
+        errs.append(f"lines/boxes differ (expected {len(exp_shapes)} shapes, got {len(got_shapes)})")
     return errs
 
 
