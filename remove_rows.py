@@ -81,9 +81,26 @@ def footer_top(rows, height):
     return min(tops) if tops else height
 
 
+def pin_line(page, rows):
+    """Where the 'stays put' zone at the bottom of the page starts.
+    Normally that's just the footer. But when a box runs down into the footer (it continues on
+    the next page), its bottom edge must stay exactly where it was too - so the pin line moves
+    up to just under the last row of content. The rows inside still slide up; the box keeps its
+    original outline and simply has blank space at the bottom, like any box at a page break.
+    Returns (pin_y, box_continues)."""
+    ft = footer_top(rows, page.rect.height)
+    continues = any(d["rect"].y0 < ft - 4 and d["rect"].y1 >= ft - 0.5 for d in page.get_drawings())
+    if not continues:
+        return ft, False
+    above = [r for r in rows if r["y1"] < ft]
+    if not above:
+        return ft, False
+    return min(ft, above[-1]["y1"] + 1.0), True
+
+
 # ---------------- the y-mapping ----------------
 
-def make_ymap(bands, pinned_from):
+def make_ymap(bands, pinned_from, per_point=False):
     """Page-space y -> new y. Above a band: unchanged. Inside: collapsed to band top.
     Below: moved up by the total height removed above it. Footer: unchanged.
     ymap.free(y) is the same rule without the footer pin, for shapes that only reach
@@ -103,6 +120,9 @@ def make_ymap(bands, pinned_from):
         return y - shift
     ymap.free = free
     ymap.pinned_from = pinned_from
+    # per_point: a box continues past the footer - each corner is judged on its own, so the
+    # box's bottom edge stays put and its sides stretch to meet it (the original outline).
+    ymap.per_point = per_point
     return ymap
 
 
@@ -146,7 +166,10 @@ def edit_stream(stream, ymap, bands, H):
             if not run:
                 return
             ys = [to_page(float(v)) for l in run for v in l.split()[1:-1:2]]
-            fn = mapy if min(ys) >= ymap.pinned_from else mapy_free
+            if ymap.per_point:
+                fn = mapy
+            else:
+                fn = mapy if min(ys) >= ymap.pinned_from else mapy_free
             for l in run:
                 toks = l.split()
                 vals = list(map(float, toks[:-1]))
@@ -247,6 +270,8 @@ def verify(src_page, new_page, bands, ymap):
         for d in page.get_drawings():
             if fmap is None:
                 f = lambda y: y
+            elif fmap.per_point:
+                f = fmap
             else:   # same one-piece rule as the edit: pinned only if entirely in the footer
                 f = fmap if d["rect"].y0 >= fmap.pinned_from - 0.01 else fmap.free
             pts = []
@@ -302,9 +327,14 @@ def visual_check(src_page, new_page, bands, ymap, zoom=3, tol=64):
             if not rows_match(A[y], B[y - px]):
                 errs.append(f"picture differs between y={top:.0f} and y={bottom:.0f}")
                 break
-    # the opened gap above the footer must be blank paper
+    # the opened gap above the footer: blank paper - or, when a box continues onto the next
+    # page, exactly the box's own blank bottom (just its two side borders), like the original
     g0, g1 = int((pin - total_shift) * zoom) + 2, int(pin * zoom) - 2
-    if any(min(B[y]) < 255 - tol for y in range(max(g0, 0), g1)):
+    if ymap.per_point:
+        ref = A[int(pin * zoom) - 2]
+        if any(not rows_match(B[y], ref) for y in range(max(g0, 0), g1)):
+            errs.append("the box bottom doesn't match the original")
+    elif any(min(B[y]) < 255 - tol for y in range(max(g0, 0), g1)):
         errs.append("something is drawn in the gap above the footer")
     f0 = int(pin * zoom) + 2
     if any(not rows_match(A[y], B[y]) for y in range(f0, min(len(A), len(B)))):
@@ -340,7 +370,8 @@ def remove_rows(src_path, out_path, ids):
         rows = page_rows(page)
         removed_text += [rows[i]["text"] for i in idxs]
         bands = merge(band_for(rows, i) for i in idxs)
-        ymap = make_ymap(bands, footer_top(rows, page.rect.height))
+        pin, continues = pin_line(page, rows)
+        ymap = make_ymap(bands, pin, per_point=continues)
 
         xrefs = page.get_contents()
         if len(xrefs) != 1:
