@@ -85,10 +85,15 @@ def footer_top(rows, height):
 
 def make_ymap(bands, pinned_from):
     """Page-space y -> new y. Above a band: unchanged. Inside: collapsed to band top.
-    Below: moved up by the total height removed above it. Footer: unchanged."""
+    Below: moved up by the total height removed above it. Footer: unchanged.
+    ymap.free(y) is the same rule without the footer pin, for shapes that only reach
+    into the footer (like a box border that continues onto the next page)."""
     def ymap(y):
         if y >= pinned_from:
             return y
+        return free(y)
+
+    def free(y):
         shift = 0.0
         for a, b in bands:
             if y >= b:
@@ -96,6 +101,8 @@ def make_ymap(bands, pinned_from):
             elif y > a:
                 return a - shift
         return y - shift
+    ymap.free = free
+    ymap.pinned_from = pinned_from
     return ymap
 
 
@@ -120,27 +127,51 @@ def edit_stream(stream, ymap, bands, H):
     mapy = lambda y: to_int(ymap(to_page(y)))
     in_band = lambda Y: any(a_ <= Y < b_ for a_, b_ in bands)
 
-    def map_path(line):
-        """Path points: "x y m" / "x y l" / "x1 y1 x2 y2 x3 y3 c". Lines, boxes AND clipping
-        frames are made of these, so they all move by the same rule as the text."""
+    mapy_free = lambda y: to_int(ymap.free(to_page(y)))
+
+    def is_path_line(line):
         toks = line.split()
-        if toks and toks[-1] in ("m", "l", "c") and all(re.fullmatch(NUM, t) for t in toks[:-1]):
-            vals = list(map(float, toks[:-1]))
-            changed = False
-            for k in range(1, len(vals), 2):
-                ny = mapy(vals[k])
-                if abs(ny - vals[k]) > 1e-9:
-                    vals[k], changed = ny, True
-            if changed:
-                return " ".join(fmt(v) for v in vals) + " " + toks[-1]
-        elif toks and toks[-1] == "re":
+        if toks and toks[-1] == "re":
             raise RowRemovalError("This report has a layout the tool doesn't support yet. Nothing was changed. Please send the file to Manjot.")
-        return line
+        return bool(toks) and toks[-1] in ("m", "l", "c") and all(re.fullmatch(NUM, t) for t in toks[:-1])
+
+    def map_paths(seq):
+        """Lines, boxes AND clipping frames are built from point lines ("x y m", "x y l",
+        "x1 y1 x2 y2 x3 y3 c"). Each run of them is one shape, and a shape moves as ONE piece:
+        it stays pinned only if it sits entirely in the footer. Otherwise a border that just
+        touches the footer would get its top moved and its bottom pinned - and stretch."""
+        out, run = [], []
+
+        def flush():
+            if not run:
+                return
+            ys = [to_page(float(v)) for l in run for v in l.split()[1:-1:2]]
+            fn = mapy if min(ys) >= ymap.pinned_from else mapy_free
+            for l in run:
+                toks = l.split()
+                vals = list(map(float, toks[:-1]))
+                new_vals = [fn(v) if k % 2 else v for k, v in enumerate(vals)]
+                if any(abs(a - b) > 1e-9 for a, b in zip(vals, new_vals)):
+                    l = " ".join(fmt(v) for v in new_vals) + " " + toks[-1]
+                out.append(l)
+            run.clear()
+
+        for l in seq:
+            if is_path_line(l):
+                run.append(l)
+            else:
+                flush()
+                out.append(l)
+        flush()
+        return out
 
     out, removed_blocks = [lines[0]], 0
+    pending = []
     i = 1
     while i < len(lines):
         line = lines[i]
+        if line.strip() == "q" and pending:
+            out.extend(map_paths(pending)); pending.clear()
 
         # A text block looks like: q / rg / BT / Tr / Tf / Tm / TJ / ET / Q
         if line.strip() == "q":
@@ -162,14 +193,20 @@ def edit_stream(stream, ymap, bands, H):
                     block[tm[0]] = " ".join(parts)
                 # Some text sits inside its own clipping frame (q / frame / W* n / BT..ET / Q).
                 # The frame has to move with the text, or the text slides out of it and vanishes.
-                block = [l if k == tm[0] else map_path(l) for k, l in enumerate(block)]
+                tm_line = block[tm[0]]
+                block = map_paths(block)
+                block[tm[0]] = tm_line
                 out.extend(block)
                 i = j + 1
                 continue
 
-        out.append(map_path(line))
+        pending.append(line)
         i += 1
+        # a non-path line (or the start of a q block) ends the current shape
+        if not is_path_line(line):
+            out.extend(map_paths(pending)); pending.clear()
 
+    out.extend(map_paths(pending))
     return "\n".join(out), removed_blocks
 
 
@@ -205,9 +242,13 @@ def verify(src_page, new_page, bands, ymap):
         errs.append("page size changed")
 
     # Lines, boxes and frames: every corner point must sit exactly where the shift rule puts it.
-    def shapes(page, f=lambda y: y):
+    def shapes(page, fmap=None):
         out = []
         for d in page.get_drawings():
+            if fmap is None:
+                f = lambda y: y
+            else:   # same one-piece rule as the edit: pinned only if entirely in the footer
+                f = fmap if d["rect"].y0 >= fmap.pinned_from - 0.01 else fmap.free
             pts = []
             for it in d["items"]:
                 for v in it[1:]:
@@ -220,8 +261,55 @@ def verify(src_page, new_page, bands, ymap):
     exp_shapes, got_shapes = shapes(src_page, ymap), shapes(new_page)
     if exp_shapes != got_shapes:
         errs.append(f"lines/boxes differ (expected {len(exp_shapes)} shapes, got {len(got_shapes)})")
+
+    errs += visual_check(src_page, new_page, bands, ymap)
     return errs
 
+
+def visual_check(src_page, new_page, bands, ymap, zoom=3, tol=64):
+    """Independent of the rules above: draw both pages as images and compare them.
+      - every strip between cuts must look the same as the original, just moved up
+      - the gap that opens above the footer must be blank paper
+      - the footer must look exactly the same
+    Differences smaller than `tol` (out of 255) are ignored: that's anti-aliasing noise
+    on edges, not anything a person could see. Plain Python, no numpy, so the .exe stays simple:
+    identical pixel rows are compared as whole byte strings (fast), and only rows that differ
+    get looked at pixel by pixel."""
+    import math
+
+    def rows_of(page):
+        pm = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), colorspace=pymupdf.csGRAY, alpha=False)
+        w, data = pm.stride, pm.samples
+        return [data[k * w:(k + 1) * w] for k in range(pm.height)]
+
+    def rows_match(ra, rb):
+        return ra == rb or all(abs(a - b) <= tol for a, b in zip(ra, rb))
+
+    A, B = rows_of(src_page), rows_of(new_page)
+    pin = ymap.pinned_from
+    edges = [0.0] + [v for b in bands for v in b] + [pin]
+    errs = []
+    total_shift = 0.0
+    for top, bottom in zip(edges[0::2], edges[1::2]):
+        shift = top - ymap.free(top) if top > 0 else 0.0
+        total_shift = shift
+        px = shift * zoom
+        if abs(px - round(px)) > 0.01:
+            continue   # can't line pixels up exactly for this strip; the other checks still apply
+        px = int(round(px))
+        y0, y1 = math.ceil(top * zoom) + 2, int(bottom * zoom) - 2
+        for y in range(y0, y1):
+            if not rows_match(A[y], B[y - px]):
+                errs.append(f"picture differs between y={top:.0f} and y={bottom:.0f}")
+                break
+    # the opened gap above the footer must be blank paper
+    g0, g1 = int((pin - total_shift) * zoom) + 2, int(pin * zoom) - 2
+    if any(min(B[y]) < 255 - tol for y in range(max(g0, 0), g1)):
+        errs.append("something is drawn in the gap above the footer")
+    f0 = int(pin * zoom) + 2
+    if any(not rows_match(A[y], B[y]) for y in range(f0, min(len(A), len(B)))):
+        errs.append("footer looks different")
+    return errs
 
 # ---------------- main ----------------
 
